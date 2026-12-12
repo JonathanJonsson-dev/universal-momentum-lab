@@ -29,6 +29,11 @@ import pandas as pd
 import yfinance as yf
 from datetime import datetime
 
+try:  # run as a script from ern_momentum/, or imported as a top-level module
+    from ralph_vince_optimal_f import format_optimal_f, optimal_f
+except ImportError:  # imported as ern_momentum.ern_momentum_blog_backtest
+    from ern_momentum.ralph_vince_optimal_f import format_optimal_f, optimal_f
+
 
 START_DATE = "1900-01-01"
 END_DATE = datetime.today().strftime("%Y-%m-%d")
@@ -49,7 +54,7 @@ PROXY_FUND_FEES = {
     "SHV": 0.0015,
 }
 TRANSACTION_COST = 0.0003  # 0.03% per side on traded weight
-VOL_TARGET = 0.595 / 2 
+VOL_TARGET = 0.889 #/ 2 # 0.595 / 2 
 VOL_WINDOW_DAYS = 32.33  # Carver's optimal volatility forecasting window for daily data
 VOL_MAX_LEVERAGE = 11.2
 OUTPUT_DIR = Path(__file__).resolve().parent / "plots"
@@ -555,6 +560,7 @@ def run_backtest() -> BacktestResult:
                 "metrics": vt_metrics,
             },
             "daily_strategy_returns": daily_strategy_returns,
+            "daily_cash_returns": daily_cash_net,
         },
     )
 
@@ -1046,14 +1052,24 @@ def main() -> None:
     # | **f** | The share of your capital you would lose if the strategy's worst day happened again. The optimiser picks it. |
     # | **Worst loss (BL)** | The worst day in the strategy's history, as a multiple of a typical day. |
     # | **G** | What a typical day moves your capital: your vol target. G = f ÷ \|worst loss\|. |
-    f = 0.3375
-    worst_loss = -9.005
-    G = f / abs(worst_loss) 
-    ralph_vince_multiplier = G / (strategy_returns.ewm(span=32).std())
-    print("\nRalph Vince full kelly multiplier based on G and rolling 30-day annualized volatility:")
-    print(ralph_vince_multiplier.iloc[-1])
-    print("\nRalph Vince half kelly multiplier based on G and rolling 30-day annualized volatility:")
-    print(ralph_vince_multiplier.iloc[-1] / 2)
+    # Uses the overlay's own vol forecast (lagged, no look-ahead) and pays the cash rate on
+    # borrowed money, so the vol target found here is the one the overlay would compound at.
+    cash_returns = result.extras.get("daily_cash_returns")
+    vol_now = realized_vol(strategy_returns, VOL_WINDOW_DAYS)
+    vol_forecast = vol_now.shift(1)
+    print("\n===== Ralph Vince optimal f =====")
+    vince_capped = None
+    for cap in (None, VOL_MAX_LEVERAGE):
+        vince = optimal_f(strategy_returns, vol_forecast, cash_returns, max_leverage=cap)
+        label = "Uncapped" if cap is None else "With overlay leverage cap"
+        print(format_optimal_f(vince, label))
+        if cap is not None:
+            vince_capped = vince
+    latest_daily_vol = vol_now.dropna().iloc[-1] / math.sqrt(252)
+    print("\nRalph Vince full f leverage for the next day (capped):")
+    print(vince_capped.leverage(latest_daily_vol))
+    print("\nRalph Vince half f leverage for the next day (capped):")
+    print(vince_capped.leverage(latest_daily_vol, fraction=0.5))
 
 if __name__ == "__main__":
     main()
