@@ -24,15 +24,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
+import leveragespace as ls
 import numpy as np
 import pandas as pd
 import yfinance as yf
 from datetime import datetime
-
-try:  # run as a script from ern_momentum/, or imported as a top-level module
-    from ralph_vince_optimal_f import format_optimal_f, optimal_f
-except ImportError:  # imported as ern_momentum.ern_momentum_blog_backtest
-    from ern_momentum.ralph_vince_optimal_f import format_optimal_f, optimal_f
 
 
 START_DATE = "1900-01-01"
@@ -57,6 +53,7 @@ TRANSACTION_COST = 0.0003  # 0.03% per side on traded weight
 VOL_TARGET = 0.889 #/ 2 # 0.595 / 2 
 VOL_WINDOW_DAYS = 32.33  # Carver's optimal volatility forecasting window for daily data
 VOL_MAX_LEVERAGE = 11.2
+VOL_FLOOR = 0.25  # lowest vol forecast, as a share of the median forecast so far
 OUTPUT_DIR = Path(__file__).resolve().parent / "plots"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -453,7 +450,10 @@ def realized_vol(series: pd.Series, window: int) -> pd.Series:
     # λ = 0.06 → span ≈ 32.33 (Carver's optimal for volatility forecasting)
      # Optimal λ = 0.06 for volatility forecasting (Carver 2017)
     # span = 2/λ - 1 ≈ 32.33
-    return series.ewm(span=window, adjust=False, min_periods=window).std(bias=False) * math.sqrt(252)
+    vol = series.ewm(span=window, adjust=False, min_periods=window).std(bias=False) * math.sqrt(252)
+    # After months in cash the forecast falls to almost zero, and the first normal day back in the
+    # market looks like a huge loss. The median uses only past data, so there is no look-ahead.
+    return vol.clip(lower=vol.expanding().median() * VOL_FLOOR)
 
 def apply_vol_target_overlay(
     base_returns: pd.Series,
@@ -1047,29 +1047,31 @@ def main() -> None:
     print("Std annual daily return: {:.5f}".format(round(strategy_returns.std() * math.sqrt(252), 5)))
     print("Sharpe ratio (annual): {:.3f}".format(round(strategy_returns.mean() / strategy_returns.std() * math.sqrt(252), 3)))
     
+    # Optimal f with the leveragespace library:
     # | Name | What it is |
     # |---|---|
-    # | **f** | The share of your capital you would lose if the strategy's worst day happened again. The optimiser picks it. |
-    # | **Worst loss (BL)** | The worst day in the strategy's history, as a multiple of a typical day. |
-    # | **G** | What a typical day moves your capital: your vol target. G = f ÷ \|worst loss\|. |
+    # | **f** | The share of your capital you would lose if the strategy's worst day happened again, before any leverage cap. The optimiser picks it. |
+    # | **Worst loss (BL)** | The worst day's return over cash, as a multiple of the vol forecast for that day. |
+    # | **Daily vol target (G)** | What a typical day moves your capital. G = f ÷ \|worst loss\|. |
     # Uses the overlay's own vol forecast (lagged, no look-ahead) and pays the cash rate on
     # borrowed money, so the vol target found here is the one the overlay would compound at.
     cash_returns = result.extras.get("daily_cash_returns")
     vol_now = realized_vol(strategy_returns, VOL_WINDOW_DAYS)
     vol_forecast = vol_now.shift(1)
-    print("\n===== Ralph Vince optimal f =====")
-    vince_capped = None
-    for cap in (None, VOL_MAX_LEVERAGE):
-        vince = optimal_f(strategy_returns, vol_forecast, cash_returns, max_leverage=cap)
-        label = "Uncapped" if cap is None else "With overlay leverage cap"
-        print(format_optimal_f(vince, label))
-        if cap is not None:
-            vince_capped = vince
     latest_daily_vol = vol_now.dropna().iloc[-1] / math.sqrt(252)
-    print("\nRalph Vince full f leverage for the next day (capped):")
-    print(vince_capped.leverage(latest_daily_vol))
-    print("\nRalph Vince half f leverage for the next day (capped):")
-    print(vince_capped.leverage(latest_daily_vol, fraction=0.5))
+    print("\n===== leveragespace optimal f =====")
+    for cap in (None, VOL_MAX_LEVERAGE):
+        best = ls.optimal_vol_target(
+            strategy_returns, vol_forecast, cash=cash_returns, max_leverage=cap
+        )
+        print("Uncapped" if cap is None else f"With overlay leverage cap ({cap:g}x)")
+        print(f"  optimal f:            {best.f:.4f}")
+        print(f"  worst loss (BL):      {best.worst_loss:.3f} vol units on {best.worst_period.date()}")
+        print(f"  daily vol target:     {best.vol_target:.5f}")
+        print(f"  full-f vol target:    {best.annual_vol_target:.3f}  (half: {best.annual_vol_target / 2:.3f})")
+        print(f"  CAGR at full f:       {best.annual_growth:.3f}")
+        print(f"  next-day leverage:    {best.leverage(latest_daily_vol):.2f}x full f, "
+              f"{best.leverage(latest_daily_vol, fraction=0.5):.2f}x half f")
 
 if __name__ == "__main__":
     main()
