@@ -57,6 +57,7 @@ from ern_momentum.ern_momentum_blog_backtest import (
     VOL_MAX_LEVERAGE,
     VOL_TARGET,
     VOL_WINDOW_DAYS,
+    MonthEndHolidays,
     allocate_weights,
     apply_expense_drag_daily,
     apply_vol_target_overlay,
@@ -129,8 +130,10 @@ def momentum_scores(prices: pd.DataFrame, cash_index: pd.Series, step: int) -> p
 
 
 def month_is_complete(day: pd.Timestamp) -> bool:
-    """True if `day` is the last business day of its month."""
-    return (day + pd.offsets.BDay(1)).month != day.month
+    """True if `day` is the last trading day of its month. Counting plain weekdays would
+    miss months whose last weekday is Good Friday or Memorial Day."""
+    next_trading_day = day + pd.offsets.CustomBusinessDay(calendar=MonthEndHolidays())
+    return next_trading_day.month != day.month
 
 
 def monthly_sample(prices: pd.DataFrame, days_before_month_end: int = 0) -> pd.DataFrame:

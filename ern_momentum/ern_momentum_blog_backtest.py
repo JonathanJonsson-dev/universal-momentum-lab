@@ -29,6 +29,8 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 from datetime import datetime
+from pandas.tseries.holiday import AbstractHolidayCalendar, GoodFriday, USMemorialDay
+from pandas.tseries.offsets import CustomBusinessDay
 
 
 START_DATE = "1900-01-01"
@@ -50,7 +52,7 @@ PROXY_FUND_FEES = {
     "SHV": 0.0015,
 }
 TRANSACTION_COST = 0.0003  # 0.03% per side on traded weight
-VOL_TARGET = 0.889 #/ 2 # 0.595 / 2 
+VOL_TARGET = 0.889 / 2 # 0.595 / 2 
 VOL_WINDOW_DAYS = 32.33  # Carver's optimal volatility forecasting window for daily data
 VOL_MAX_LEVERAGE = 11.2
 VOL_FLOOR = 0.25  # lowest vol forecast, as a share of the median forecast so far
@@ -385,14 +387,25 @@ def max_drawdown(wealth: pd.Series) -> float:
     return float(drawdowns.min()) if not drawdowns.empty else float("nan")
 
 
-def drop_incomplete_last_month(data: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
-    """Remove the last row if it's a partial (in-progress) month."""
-    if data.empty:
-        return data
-    last_date = data.index[-1]
-    if getattr(last_date, "is_month_end", False):
-        return data
-    return data.iloc[:-1]
+class MonthEndHolidays(AbstractHolidayCalendar):
+    """US market holidays that can fall on the last weekday of a month."""
+
+    rules = [GoodFriday, USMemorialDay]
+
+
+def drop_incomplete_last_month(
+    monthly: pd.DataFrame | pd.Series, last_day: pd.Timestamp
+) -> pd.DataFrame | pd.Series:
+    """Remove the row of the month of `last_day`, the last day with data, if it is unfinished.
+
+    The month is finished when the next trading day is in another month. The labels of `monthly`
+    cannot tell: resample("ME") labels an unfinished month with its month end too.
+    """
+    month = last_day.to_period("M")
+    next_trading_day = last_day + CustomBusinessDay(calendar=MonthEndHolidays())
+    if next_trading_day.to_period("M") != month:
+        return monthly
+    return monthly[monthly.index.to_period("M") != month]
 
 
 def compute_metrics(
@@ -481,9 +494,9 @@ def run_backtest() -> BacktestResult:
 
     monthly_prices = daily_prices.resample("ME").last().dropna(how="any")
     monthly_cash_returns = daily_to_monthly_returns(daily_cash_returns)
-    # Drop in-progress month so weights use only completed months (blog timing).
-    monthly_prices = drop_incomplete_last_month(monthly_prices)
-    monthly_cash_returns = drop_incomplete_last_month(monthly_cash_returns)
+    # The in-progress month stays in: its weights, set by last month's signals, drive the daily
+    # returns. Only the monthly metrics leave it out.
+    last_day = daily_prices.index[-1]
     common_months = monthly_prices.index.intersection(monthly_cash_returns.index)
     monthly_prices = monthly_prices.loc[common_months]
     monthly_cash_returns = monthly_cash_returns.loc[common_months]
@@ -505,7 +518,8 @@ def run_backtest() -> BacktestResult:
     asset_returns, cash_returns = apply_expense_drag(asset_returns, cash_returns, proxies)
 
     portfolio_returns = compute_portfolio_returns(weights, asset_returns, cash_returns)
-    metrics = compute_metrics(portfolio_returns, cash_returns)
+    complete_returns = drop_incomplete_last_month(portfolio_returns, last_day)
+    metrics = compute_metrics(complete_returns, cash_returns.loc[complete_returns.index])
 
     daily_asset_returns = daily_prices.pct_change().dropna()
     daily_asset_returns = daily_asset_returns.loc[
@@ -537,7 +551,8 @@ def run_backtest() -> BacktestResult:
     print(vt_scaling)
     vt_monthly = daily_to_monthly_returns(vt_daily)
     vt_monthly = vt_monthly.loc[cash_returns.index.intersection(vt_monthly.index)]
-    vt_metrics = compute_metrics(vt_monthly, cash_returns)
+    vt_complete = drop_incomplete_last_month(vt_monthly, last_day)
+    vt_metrics = compute_metrics(vt_complete, cash_returns.loc[vt_complete.index])
 
     return BacktestResult(
         name="ERN Momentum Allocation",
@@ -550,8 +565,8 @@ def run_backtest() -> BacktestResult:
             "momentum_scores": momentum_scores,
             "idm": idm_series,
             "coverage": (
-                portfolio_returns.index.min().date(),
-                portfolio_returns.index.max().date(),
+                complete_returns.index.min().date(),
+                complete_returns.index.max().date(),
             ),
             "vol_target": {
                 "daily_returns": vt_daily,
@@ -604,7 +619,7 @@ def plot_strategy(result: BacktestResult, outfile: Path | None = None) -> Path |
         ax.plot(
             vt_wealth.index,
             vt_wealth.values,
-            label="Vol-target 50% (30ud)",
+            label=f"Vol-target {VOL_TARGET:.1%}",
             linestyle="--",
             linewidth=1.2,
         )
@@ -674,7 +689,7 @@ def plot_drawdowns(result: BacktestResult, outfile: Path | None = None) -> Path 
     fig, ax = plt.subplots(figsize=(10, 5))
     ax.plot(base_dd.index, base_dd.values, label="Momentum strategy", linewidth=1.5)
     if vt_dd is not None and not vt_dd.empty:
-        ax.plot(vt_dd.index, vt_dd.values, label="Vol-target 50% (30d)", linestyle="--", linewidth=1.2)
+        ax.plot(vt_dd.index, vt_dd.values, label=f"Vol-target {VOL_TARGET:.1%}", linestyle="--", linewidth=1.2)
     ax.set_title("Drawdowns Over Time")
     ax.set_xlabel("Date")
     ax.set_ylabel("Drawdown")
@@ -707,7 +722,7 @@ def plot_scaling(result: BacktestResult, outfile: Path | None = None) -> Path | 
 
     fig, ax = plt.subplots(figsize=(10, 4))
     scaling.plot(ax=ax)
-    ax.set_title("Vol-Target Scaling (30d @ 50% target)")
+    ax.set_title(f"Vol-Target Scaling ({VOL_TARGET:.1%} target, EWMA span {VOL_WINDOW_DAYS:g} days)")
     ax.set_ylabel("Leverage")
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
@@ -993,7 +1008,7 @@ def main() -> None:
     
     start, end = result.extras["coverage"]
     print("===== ERN Momentum Allocation Backtest =====")
-    print(f"Sample covers {start} -> {end}")
+    print(f"Monthly metrics cover {start} -> {end} (completed months)")
     print("\nProxies used:")
     for asset, ticker in result.extras["proxies"].items():
         print(f"  {asset:<6}: {ticker}")
@@ -1001,8 +1016,8 @@ def main() -> None:
     print(format_metrics(result.metrics))
     print("\nMost recent weights:")
     print(result.weights.tail().round(3))
-    # Print the 20 last weights
-    print("\nLast 20 months of weights:")
+    # Print the 200 last weights
+    print("\nLast 200 months of weights:")
     print(result.weights.tail(200).round(3))
     idm = result.extras.get("idm")
     if isinstance(idm, pd.Series):
@@ -1011,7 +1026,7 @@ def main() -> None:
     
     vt_info = result.extras.get("vol_target")
     if vt_info:
-        print("\n===== 30-Day Vol Target Overlay ({:.2f}% target) =====".format(VOL_TARGET * 100))
+        print(f"\n===== Vol Target Overlay ({VOL_TARGET:.1%} target, EWMA span {VOL_WINDOW_DAYS:g} days) =====")
         print(format_metrics(vt_info["metrics"]))
         scaling = vt_info["scaling"].dropna()
         if not scaling.empty:
@@ -1021,7 +1036,7 @@ def main() -> None:
                 f"median {scaling.median():.2f}, "
                 f"95th pct {scaling.quantile(0.95):.2f})"
             )
-            print(f"Latest overlay leverage: {scaling.iloc[-1]:.2f}x")
+            print(f"Overlay leverage used on {scaling.index[-1].date()}: {scaling.iloc[-1]:.2f}x")
     plot_path = plot_strategy(result)
     if plot_path:
         print(f"\nSaved plot to {plot_path}")
@@ -1072,6 +1087,23 @@ def main() -> None:
         print(f"  CAGR at full f:       {best.annual_growth:.3f}")
         print(f"  next-day leverage:    {best.leverage(latest_daily_vol):.2f}x full f, "
               f"{best.leverage(latest_daily_vol, fraction=0.5):.2f}x half f")
+
+    # The same vol target learned online: before each day, every target from 0% to 100% is weighted
+    # by what it would have made so far. Optimal f above picks its target with the whole history in
+    # hand. This one never sees the future, so its CAGR is not flattered by hindsight.
+    print("\n===== leveragespace online vol target =====")
+    for cap in (None, VOL_MAX_LEVERAGE):
+        learned = ls.learn_vol_target(
+            strategy_returns, vol_forecast, cash=cash_returns, max_leverage=cap
+        )
+        weight = learned.targets["weight"]
+        low, high = weight.index[weight.cumsum().searchsorted([0.1, 0.9])]
+        print("Uncapped" if cap is None else f"With overlay leverage cap ({cap:g}x)")
+        print(f"  online vol target:    {learned.annual_vol_target:.3f}  (half: {learned.annual_vol_target / 2:.3f})")
+        print(f"  80% of weight on:     {low:.2f} to {high:.2f}")
+        print(f"  CAGR following it:    {learned.annual_growth:.3f}")
+        print(f"  next-day leverage:    {learned.leverage(latest_daily_vol):.2f}x full, "
+              f"{learned.leverage(latest_daily_vol, fraction=0.5):.2f}x half")
 
 if __name__ == "__main__":
     main()
