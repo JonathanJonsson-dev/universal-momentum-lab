@@ -56,11 +56,11 @@ VOL_TARGET = 0.889 / 2 # 0.595 / 2
 VOL_WINDOW_DAYS = 32.33  # Carver's optimal volatility forecasting window for daily data
 VOL_MAX_LEVERAGE = 11.2
 VOL_FLOOR = 0.25  # lowest vol forecast, as a share of the median forecast so far
-# The goal for leveragespace's GoalPolicy, as in ern_goal_comparison.py: reach GOAL_WEALTH from
-# WEALTH_NOW within GOAL_MONTHS months.
-GOAL_WEALTH = 5_000_000  # 500_000 + (25_000 * 6)
+# The goal for leveragespace's GoalPolicy: reach GOAL_WEALTH from WEALTH_NOW by GOAL_DEADLINE.
+GOAL_WEALTH = 1_000_000  # 500_000 + (25_000 * 6)
 WEALTH_NOW = 550_000
-GOAL_MONTHS = 12 * 6
+GOAL_DEADLINE = "2027-12-31"
+GOAL_MONTHS = ls.months_until(GOAL_DEADLINE)  # whole months left, counted from the day it runs
 MONTHLY_SAVINGS = 15_000  # paid in at the end of every month
 GOAL_MAX_LEVERAGE = VOL_MAX_LEVERAGE  # held for a whole month, unlike the overlay's daily leverage
 OUTPUT_DIR = Path(__file__).resolve().parent / "plots"
@@ -1113,7 +1113,7 @@ def main() -> None:
               f"{learned.leverage(latest_daily_vol, fraction=0.5):.2f}x half")
 
     # GoalPolicy, Browne's problem on the strategy's own months: the leverage with the best chance of
-    # reaching GOAL_WEALTH within GOAL_MONTHS, by wealth and months left. It holds the leverage for
+    # reaching GOAL_WEALTH by GOAL_DEADLINE, by wealth and months left. It holds the leverage for
     # a whole month and sees only month ends. A fall within a month can be deeper, and a leverage of
     # 1 / that fall would have lost everything, so the worst one is printed too.
     monthly = drop_incomplete_last_month(
@@ -1126,8 +1126,9 @@ def main() -> None:
     within_month = (1 + strategy_returns).groupby(strategy_returns.index.to_period("M")).cumprod() - 1
     worst_fall = within_month.min()
     print("\n===== leveragespace goal policy =====")
-    print(f"Reach {GOAL_WEALTH:,.0f} from {WEALTH_NOW:,.0f} within {GOAL_MONTHS} months, saving "
+    print(f"Reach {GOAL_WEALTH:,.0f} from {WEALTH_NOW:,.0f} by {GOAL_DEADLINE}, saving "
           f"{MONTHLY_SAVINGS:,.0f} a month, with leverage up to {GOAL_MAX_LEVERAGE:g}x")
+    print(f"  months left:            {GOAL_MONTHS}")
     print(f"  chance of reaching it:  {policy.probability(WEALTH_NOW):.1%}")
     print(f"  leverage this month:    {policy.leverage(WEALTH_NOW):g}x")
     print(f"  worst fall in a month:  {worst_fall:.1%} on {within_month.idxmin().date()} "
